@@ -13,7 +13,7 @@ from sqlalchemy import func
 from app.backend.classes.accounting_entry_class import AccountingEntryClass
 
 # Nunca emitir BTE al SII para estos RUT (aunque marquen "Tiene RUT = Sí").
-_BTE_SII_BLOCKED_RUTS = frozenset({"271413998"})
+_BTE_SII_BLOCKED_RUTS = frozenset()
 
 
 def _normalize_rut_digits(rut) -> str:
