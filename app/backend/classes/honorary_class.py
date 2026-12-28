@@ -474,8 +474,20 @@ class HonoraryClass:
         
         for honorary in honoraries:
             try:
-                # Usar el periodo fijo 2025-12 para todos los honorarios
-                period = "2025-12"
+                # Periodo = mes en que se creó el honorario (added_date)
+                added = honorary.added_date or datetime.now()
+                if isinstance(added, datetime):
+                    period = added.strftime("%Y-%m")
+                elif isinstance(added, date):
+                    period = added.strftime("%Y-%m")
+                else:
+                    period = str(added)[:7]
+                if len(period) != 7 or period[4] != "-":
+                    errors.append({
+                        "honorary_id": honorary.id,
+                        "error": "No se pudo obtener el periodo desde added_date",
+                    })
+                    continue
                 american_date = period + '-01'
                 utf8_date = HelperClass.convert_to_utf8(american_date)
                 expense_type = '443000344'
@@ -539,9 +551,9 @@ class HonoraryClass:
                     })
                     continue
                 
-                # Actualizar el honorario: status_id = 15 y period = "2025-12"
+                # Actualizar el honorario: status_id = 15 y periodo del mes de creación
                 honorary.status_id = 15
-                honorary.period = "2025-12"
+                honorary.period = period
                 honorary.updated_date = datetime.now()
                 
                 self.db.add(honorary)

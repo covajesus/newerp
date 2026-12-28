@@ -1,5 +1,6 @@
 import requests
 import json
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime, timedelta
 from dateutil.relativedelta import relativedelta
 from types import SimpleNamespace
@@ -2658,6 +2659,22 @@ class DteClass:
                 "message": f"Error en reenvío masivo: {str(e)}"
             }
 
+    def _generate_complete_dte_by_id(self, dte_id: int):
+        """Emite un DTE con sesión propia (thread-safe para heartbeats SSE)."""
+        from app.backend.db.database import SessionLocal
+
+        db = SessionLocal()
+        try:
+            worker = DteClass(db)
+            dte = db.query(DteModel).filter(DteModel.id == int(dte_id)).first()
+            if not dte:
+                return {"status": "error", "message": f"DTE {dte_id} no encontrado"}
+            return worker._generate_complete_dte(dte)
+        except Exception as e:
+            return {"status": "error", "message": f"Error generando DTE {dte_id}: {str(e)}"}
+        finally:
+            db.close()
+
     def _generate_complete_dte(self, dte):
         """
         Método auxiliar para generar un DTE completo (folio, PDF, etc.)
@@ -2671,11 +2688,16 @@ class DteClass:
             # Si el DTE ya tiene folio, solo necesitamos el URL del PDF
             if dte.folio and dte.folio != 0:
                 pdf_url = f"https://jisparking.com/api/backend/dtes/download_pdf/{dte.folio}/{dte.dte_type_id}"
-                return {
+                result = {
                     "status": "success",
                     "message": "DTE ya generado",
-                    "pdf_url": pdf_url
+                    "pdf_url": pdf_url,
+                    "folio": dte.folio,
                 }
+                if int(dte.dte_type_id or 0) == 61:
+                    # Evita que el masivo marque la NC como error por falta de nc_channel.
+                    result["nc_channel"] = "already_emitted"
+                return result
 
             self._prepare_massive_emit_category(dte)
             # Crear un objeto form_data simulado
@@ -2912,28 +2934,44 @@ class DteClass:
                         }
                         continue
                     
-                    # VERIFICACIÓN 2: Validar duplicado por RUT, tipo de DTE, periodo y sucursal ANTES de generar
-                    # Buscar DTEs del mismo cliente, tipo, período y sucursal que ya estén procesados (status 4 o 5)
-                    duplicate_filter = [
-                        DteModel.rut == dte.rut,
-                        DteModel.dte_type_id == dte.dte_type_id,
-                        DteModel.period == current_period,
-                        DteModel.dte_version_id == 1,
-                        DteModel.status_id.in_([4, 5]),  # Solo considerar los que ya fueron procesados
-                        DteModel.id != dte.id
-                    ]
-                    
-                    # Siempre filtrar por sucursal específica para evitar duplicados
-                    duplicate_filter.append(DteModel.branch_office_id == dte.branch_office_id)
-                    
-                    existing_dte = self.db.query(DteModel).filter(*duplicate_filter).first()
-                    
+                    # VERIFICACIÓN 2: duplicados
+                    # Boletas/facturas: mismo RUT+tipo+periodo+sucursal ya emitido.
+                    # NC (61): NUNCA por RUT (un cliente puede tener muchas NC).
+                    # Solo bloquear si ya existe NC emitida para el mismo denied_folio.
+                    if int(dte.dte_type_id or 0) == 61:
+                        denied = getattr(dte, "denied_folio", None)
+                        existing_dte = None
+                        if denied not in (None, "", 0, "0"):
+                            existing_dte = (
+                                self.db.query(DteModel)
+                                .filter(
+                                    DteModel.dte_type_id == 61,
+                                    DteModel.denied_folio == str(denied),
+                                    DteModel.status_id.in_([4, 5]),
+                                    DteModel.id != dte.id,
+                                )
+                                .first()
+                            )
+                    else:
+                        duplicate_filter = [
+                            DteModel.rut == dte.rut,
+                            DteModel.dte_type_id == dte.dte_type_id,
+                            DteModel.period == current_period,
+                            DteModel.dte_version_id == 1,
+                            DteModel.status_id.in_([4, 5]),
+                            DteModel.id != dte.id,
+                            DteModel.branch_office_id == dte.branch_office_id,
+                        ]
+                        existing_dte = self.db.query(DteModel).filter(*duplicate_filter).first()
+
                     if existing_dte:
-                        # Eliminar el DTE duplicado de la BD (no generar en LibreDTE)
-                        print(f"⚠️ DTE duplicado detectado: ID {dte.id} - Cliente {dte.rut} - Ya existe ID {existing_dte.id} (folio {existing_dte.folio})")
+                        print(
+                            f"⚠️ DTE duplicado detectado: ID {dte.id} - Cliente {dte.rut} - "
+                            f"Ya existe ID {existing_dte.id} (folio {existing_dte.folio})"
+                        )
                         self.db.delete(dte)
                         self.db.commit()
-                        
+
                         failed_sends += 1
                         yield {
                             "type": "dte_result",
@@ -2941,20 +2979,59 @@ class DteClass:
                             "status": "duplicate_deleted",
                             "message": f"DTE duplicado eliminado (ya existe folio {existing_dte.folio})",
                             "current": i,
-                            "total": total_dtes
+                            "total": total_dtes,
                         }
                         continue
+
+                    # Generar en hilo con sesión propia y heartbeats SSE cada 15s
+                    # (NC/SF puede bloquear >3 min; sin esto la barra no avanza).
+                    generation_result = None
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        future = pool.submit(self._generate_complete_dte_by_id, dte.id)
+                        while True:
+                            done, _ = wait([future], timeout=15, return_when=FIRST_COMPLETED)
+                            if done:
+                                generation_result = future.result()
+                                break
+                            yield {
+                                "type": "heartbeat",
+                                "current": i,
+                                "total": total_dtes,
+                                "percentage": round((i / total_dtes) * 100, 2),
+                                "processing_dte": {
+                                    "id": dte.id,
+                                    "rut": dte.rut,
+                                    "dte_type_id": dte.dte_type_id,
+                                    "folio": getattr(dte, "folio", None),
+                                    "denied_folio": getattr(dte, "denied_folio", None),
+                                },
+                                "successful_sends": successful_sends,
+                                "failed_sends": failed_sends,
+                                "message": (
+                                    f"Aún emitiendo DTE {i}/{total_dtes} "
+                                    f"(id={dte.id}, tipo={dte.dte_type_id}). "
+                                    f"SimpleFactura/LibreDTE en curso…"
+                                ),
+                            }
+
+                    # Refrescar estado local tras emisión en otra sesión
+                    try:
+                        self.db.expire(dte)
+                        self.db.refresh(dte)
+                    except Exception:
+                        dte = (
+                            self.db.query(DteModel)
+                            .filter(DteModel.id == dte.id)
+                            .first()
+                        ) or dte
                     
-                    # Generar el DTE completo SOLO si no hay duplicados
-                    generation_result = self._generate_complete_dte(dte)
-                    
-                    if generation_result.get("status") == "error":
+                    if not generation_result or generation_result.get("status") == "error":
                         failed_sends += 1
                         yield {
                             "type": "dte_result",
                             "dte_id": dte.id,
                             "status": "generation_error",
-                            "message": generation_result.get("message", "Error en generación"),
+                            "message": (generation_result or {}).get("message", "Error en generación"),
                             "current": i,
                             "total": total_dtes
                         }
@@ -3010,17 +3087,26 @@ class DteClass:
                     except Exception:
                         remaining_dtes = 0
                     
-                    # NC: sin correo ni WhatsApp; solo se informa la emisión.
+                    # NC: sin WhatsApp; solo se informa la emisión.
                     if dte.dte_type_id == 61:
                         email_result = generation_result.get("email") or {}
                         channel = generation_result.get("nc_channel") or "unknown"
-                        if channel == "simplefactura_v2":
+                        if channel in ("simplefactura_v2", "libredte", "already_emitted"):
                             successful_sends += 1
+                            if channel == "simplefactura_v2":
+                                msg = "NC v2 emitida (sin WhatsApp)"
+                            elif channel == "libredte":
+                                msg = "NC LibreDTE emitida (sin WhatsApp)"
+                            else:
+                                msg = "NC ya estaba emitida"
                             yield {
                                 "type": "dte_result",
                                 "dte_id": dte.id,
+                                "dte_type_id": 61,
+                                "folio": generation_result.get("folio") or getattr(dte, "folio", None),
+                                "rut": dte.rut,
                                 "status": "success",
-                                "message": "NC v2 emitida (sin correo ni WhatsApp)",
+                                "message": msg,
                                 "customer_name": customer_name,
                                 "customer_phone": customer_phone,
                                 "current": i,
@@ -3029,26 +3115,14 @@ class DteClass:
                                 "email": email_result,
                                 "nc_channel": channel,
                             }
-                        elif channel == "libredte":
-                            successful_sends += 1
-                            yield {
-                                "type": "dte_result",
-                                "dte_id": dte.id,
-                                "status": "success",
-                                "message": "NC LibreDTE emitida (sin WhatsApp)",
-                                "customer_name": customer_name,
-                                "customer_phone": customer_phone,
-                                "current": i,
-                                "total": total_dtes,
-                                "remaining_dtes": remaining_dtes,
-                                "nc_channel": channel,
-                            }
                         else:
                             failed_sends += 1
                             yield {
                                 "type": "dte_result",
                                 "dte_id": dte.id,
-                                "status": "email_error" if channel == "simplefactura_v2" else "generation_error",
+                                "dte_type_id": 61,
+                                "rut": dte.rut,
+                                "status": "generation_error",
                                 "message": email_result.get("message")
                                 or generation_result.get("message")
                                 or "Error NC masiva",
