@@ -108,6 +108,7 @@ def emit_bte(
     monto: int,
     issue_date: date | None = None,
     timeout: float = 45.0,
+    exclude_folios: set[int] | None = None,
 ) -> BteEmitResult:
     if int(monto) < 1:
         raise ValueError("El monto debe ser al menos 1")
@@ -116,11 +117,27 @@ def emit_bte(
         raise ValueError("El RUT del beneficiario debe ser de persona natural")
     when = issue_date or date.today()
     comuna_name = _comuna_name(int(region), int(comuna)) or ""
+    used_folios = {int(f) for f in (exclude_folios or set()) if f}
 
-    # Zeus SII a veces falla el handshake TLS (BAD_SIGNATURE / connection reset).
-    # Reintentar con backoff y alternar TLS 1.2 no reemite si el fallo es pre-confirmación.
+    def _recover() -> BteEmitResult | None:
+        return find_matching_emitted_bte(
+            login_rut=login_rut,
+            password=password,
+            beneficiary_rut=f"{ben_body}-{ben_dv}",
+            monto=int(monto),
+            issue_date=when,
+            exclude_folios=used_folios,
+            timeout=timeout,
+        )
+
+    # Si un intento anterior cortó la respuesta, la boleta puede existir en el SII.
+    recovered = _recover()
+    if recovered:
+        return recovered
+
+    # Zeus SII a veces corta la conexión. Antes de reemitir se consulta si la BTE ya quedó creada.
     last_err: Exception | None = None
-    max_attempts = 4
+    max_attempts = 6
     for attempt in range(max_attempts):
         prefer_tls12 = attempt >= 2
         try:
@@ -141,14 +158,23 @@ def emit_bte(
                 prefer_tls12=prefer_tls12,
             )
         except RuntimeError:
+            recovered = _recover()
+            if recovered:
+                return recovered
             raise
         except Exception as exc:
             if not _is_transient_tls_or_network_error(exc):
                 raise
             last_err = exc
+            recovered = _recover()
+            if recovered:
+                return recovered
             if attempt + 1 < max_attempts:
-                time.sleep(0.8 * (attempt + 1))
+                time.sleep(1.5 * (attempt + 1))
                 continue
+    recovered = _recover()
+    if recovered:
+        return recovered
     raise RuntimeError(f"Error de red al emitir BTE: {last_err}")
 
 
@@ -264,7 +290,39 @@ def list_emitted(
 ) -> list[BteListItem]:
     if not (1 <= int(month) <= 12):
         raise ValueError("Mes inválido")
-    with _managed_sii_client(timeout) as client:
+    last_err: Exception | None = None
+    for attempt in range(4):
+        try:
+            return _list_emitted_once(
+                login_rut=login_rut,
+                password=password,
+                year=int(year),
+                month=int(month),
+                timeout=timeout,
+                prefer_tls12=attempt >= 2,
+            )
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            if not _is_transient_tls_or_network_error(exc):
+                raise
+            last_err = exc
+            if attempt + 1 < 4:
+                time.sleep(1.2 * (attempt + 1))
+                continue
+    raise RuntimeError(f"Error de red al consultar BTE emitidas: {last_err}")
+
+
+def _list_emitted_once(
+    *,
+    login_rut: str,
+    password: str,
+    year: int,
+    month: int,
+    timeout: float,
+    prefer_tls12: bool = False,
+) -> list[BteListItem]:
+    with _managed_sii_client(timeout, prefer_tls12=prefer_tls12) as client:
         _login(client, login_rut, password, _TARGET_CONS)
         r0 = client.get(_TARGET_CONS)
         html = r0.text or ""
@@ -272,21 +330,89 @@ def list_emitted(
             raise RuntimeError("Sesión SII inválida al consultar BTE emitidas.")
 
         fields = {
-            **_extract_inputs(html),
+            "CNTR": "1",
+            "PAGINA": "1",
+            "AUTEN": "RUTCLAVE",
             "TIPO": "mensual",
-            "ano": str(int(year)),
-            "mes": f"{int(month):02d}",
-            "ANO": str(int(year)),
-            "MES": f"{int(month):02d}",
+            "MESM": f"{int(month):02d}",
+            "ANOM": str(int(year)),
+            "consultaM": "Consultar",
         }
-        action = _extract_form_action(html) or "/cvc_cgi/bte/bte_indiv_cons"
-        html = _post(client, action, fields, referer=_TARGET_CONS)
+        html = _post(client, "/cvc_cgi/bte/bte_indiv_cons2", fields, referer=_TARGET_CONS)
+        if (html or "").strip() in ("Error 500", "") or len(html or "") < 40:
+            raise RuntimeError("El SII no devolvió el informe mensual de BTE emitidas.")
         hard = _classify_error(html)
         if hard and "no hay" not in hard.lower() and "sin inform" not in hard.lower():
-            # empty period is ok
             if "autorizad" in hard.lower() or "autentic" in hard.lower():
                 raise RuntimeError(hard)
-        return _parse_emitidas_table(html)
+        items = _parse_emitidas_table(html)
+        pages = 1
+        page_match = re.search(r"gina\s+\d+\s+de\s+(\d+)", html or "", flags=re.I)
+        if page_match:
+            pages = max(1, int(page_match.group(1)))
+        for page in range(2, pages + 1):
+            fields["PAGINA"] = str(page)
+            page_html = _post(client, "/cvc_cgi/bte/bte_indiv_cons2", fields, referer=_TARGET_CONS)
+            items.extend(_parse_emitidas_table(page_html))
+        return items
+
+
+def find_matching_emitted_bte(
+    *,
+    login_rut: str,
+    password: str,
+    beneficiary_rut: str,
+    monto: int,
+    issue_date: date,
+    exclude_folios: set[int] | None = None,
+    timeout: float = 45.0,
+) -> BteEmitResult | None:
+    """Busca en el SII una BTE vigente ya emitida para no duplicarla tras un corte de red."""
+    try:
+        items = list_emitted(
+            login_rut=login_rut,
+            password=password,
+            year=issue_date.year,
+            month=issue_date.month,
+            timeout=timeout,
+        )
+    except Exception as exc:
+        print(f"No se pudo consultar BTE emitidas para recuperar folio: {exc}")
+        return None
+
+    target_rut = re.sub(r"[^0-9Kk]", "", str(beneficiary_rut or "")).upper()
+    used = {int(f) for f in (exclude_folios or set()) if f}
+    matches: list[BteListItem] = []
+    for item in items:
+        if item.folio is None or int(item.folio) in used:
+            continue
+        if (item.status or "").lower().startswith("anul"):
+            continue
+        item_rut = re.sub(r"[^0-9Kk]", "", str(item.beneficiary_rut or "")).upper()
+        if item_rut != target_rut:
+            continue
+        if item.issue_date and item.issue_date != issue_date.isoformat():
+            continue
+        if item.monto_bruto is not None and int(item.monto_bruto) != int(monto):
+            continue
+        matches.append(item)
+    if not matches:
+        return None
+    chosen = max(matches, key=lambda row: int(row.folio or 0))
+    bruto = int(chosen.monto_bruto or monto)
+    ret = int(chosen.retencion or retention_amount(bruto))
+    liq = int(chosen.liquido or liquido_amount(bruto))
+    return BteEmitResult(
+        folio=int(chosen.folio),
+        issue_date=chosen.issue_date or issue_date.isoformat(),
+        beneficiary_rut=chosen.beneficiary_rut or beneficiary_rut,
+        beneficiary_name=chosen.beneficiary_name or "",
+        service=chosen.service or "",
+        monto_bruto=bruto,
+        retencion=ret,
+        liquido=liq,
+        status="emitida",
+    )
 
 
 def annul_bte(
@@ -346,6 +472,8 @@ def _is_transient_tls_or_network_error(exc: BaseException) -> bool:
         "temporarily unavailable",
         "eof occurred",
         "wrong version number",
+        "disconnected",
+        "server disconnected",
     )
     return any(m in msg for m in markers)
 
@@ -650,49 +778,56 @@ def _extract_plain_error(html: str) -> str | None:
 
 
 def _parse_emitidas_table(html: str) -> list[BteListItem]:
-    """Best-effort parse of SII HTML table for emitted BTEs."""
+    """Parsea el informe mensual del SII: folio, receptor y montos."""
     items: list[BteListItem] = []
+    rut_re = re.compile(r"^\d{1,8}-[\dkK]$")
     rows = re.findall(r"<tr[^>]*>(.*?)</tr>", html or "", flags=re.I | re.S)
     for row in rows:
         cells = [
             re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", unescape(c))).strip()
             for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row, flags=re.I | re.S)
         ]
-        if len(cells) < 3:
+        if len(cells) < 6:
             continue
-        # Skip header-ish rows
         joined = " ".join(cells).lower()
-        if "folio" in joined and "rut" in joined:
+        if "brutos" in joined and "estado" in joined:
             continue
         folio = None
-        for c in cells[:3]:
-            digits = re.sub(r"[^\d]", "", c)
-            if digits and len(digits) <= 10:
-                try:
-                    folio = int(digits)
-                    break
-                except ValueError:
-                    pass
+        for c in cells:
+            if re.fullmatch(r"\d{1,10}", c):
+                folio = int(c)
+                break
         if folio is None:
             continue
-        fecha = next((c for c in cells if re.match(r"\d{1,2}[/-]\d{1,2}[/-]\d{2,4}", c)), None)
-        rut = next((c for c in cells if re.match(r"^\d{1,8}-[\dkK]$", c.replace(".", ""))), None)
+        ruts = [c.replace(".", "").upper() for c in cells if rut_re.match(c.replace(".", ""))]
+        beneficiary_rut = ruts[-1] if ruts else None
+        beneficiary_name = None
+        if beneficiary_rut:
+            for idx, cell in enumerate(cells):
+                if cell.replace(".", "").upper() == beneficiary_rut and idx + 1 < len(cells):
+                    beneficiary_name = cells[idx + 1] or None
+                    break
+        dates = [c for c in cells if re.match(r"\d{1,2}[/-]\d{1,2}[/-]\d{2,4}", c)]
+        fecha = dates[-1] if dates else None
         montos = []
         for c in cells:
-            d = re.sub(r"[.\s]", "", c)
-            if re.fullmatch(r"\d{3,}", d):
-                montos.append(int(d))
+            compact = re.sub(r"[.\s]", "", c)
+            if re.fullmatch(r"\d{3,}", compact) and int(compact) != folio:
+                montos.append(int(compact))
+        bruto = montos[-3] if len(montos) >= 3 else (montos[0] if montos else None)
+        retencion = montos[-2] if len(montos) >= 2 else None
+        liquido = montos[-1] if len(montos) >= 3 else None
         status = "anulada" if "anul" in joined else "emitida"
         items.append(
             BteListItem(
                 folio=folio,
                 issue_date=_normalize_date(fecha) if fecha else None,
-                beneficiary_rut=rut.replace(".", "").upper() if rut else None,
-                beneficiary_name=None,
+                beneficiary_rut=beneficiary_rut,
+                beneficiary_name=beneficiary_name,
                 service=None,
-                monto_bruto=montos[0] if montos else None,
-                retencion=montos[1] if len(montos) > 1 else None,
-                liquido=montos[2] if len(montos) > 2 else None,
+                monto_bruto=bruto,
+                retencion=retencion,
+                liquido=liquido,
                 status=status,
             )
         )

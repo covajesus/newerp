@@ -451,167 +451,14 @@ class HonoraryClass:
 
     def massive_accountability(self):
         """
-        Crea asientos contables masivos para todos los honorarios con status_id = 2.
-        Recorre toda la tabla honoraries y genera un asiento contable para cada uno,
-        similar al método impute pero procesando todos los registros de una vez.
+        La imputación masiva por cron queda desactivada.
+        Los honorarios aceptados se imputan solo de forma manual.
         """
-        TOKEN = "JXou3uyrc7sNnP2ewOCX38tWZ6BTm4D1"
-        
-        # Buscar todos los honorarios con status_id = 2
-        honoraries = self.db.query(HonoraryModel).filter(HonoraryModel.status_id == 2).all()
-        
-        if not honoraries:
-            return {
-                "status": "success",
-                "message": "No se encontraron honorarios con status_id = 2 para procesar",
-                "processed": 0,
-                "errors": []
-            }
-        
-        settings = SettingClass(self.db).get()
-        processed = 0
-        errors = []
-        
-        for honorary in honoraries:
-            try:
-                # Periodo = mes en que se creó el honorario (added_date)
-                added = honorary.added_date or datetime.now()
-                if isinstance(added, datetime):
-                    period = added.strftime("%Y-%m")
-                elif isinstance(added, date):
-                    period = added.strftime("%Y-%m")
-                else:
-                    period = str(added)[:7]
-                if len(period) != 7 or period[4] != "-":
-                    errors.append({
-                        "honorary_id": honorary.id,
-                        "error": "No se pudo obtener el periodo desde added_date",
-                    })
-                    continue
-                american_date = period + '-01'
-                utf8_date = HelperClass.convert_to_utf8(american_date)
-                expense_type = '443000344'
-                
-                branch_office = self.db.query(BranchOfficeModel).filter(
-                    BranchOfficeModel.id == honorary.branch_office_id
-                ).first()
-                
-                if not branch_office:
-                    errors.append({
-                        "honorary_id": honorary.id,
-                        "error": "No se encontró la sucursal asociada"
-                    })
-                    continue
-                
-                gloss = (
-                    branch_office.branch_office
-                    + "_"
-                    + expense_type
-                    + "_"
-                    + utf8_date
-                    + "_Honorario_"
-                    + str(honorary.id)
-                )
-                
-                gross_amount = HelperClass().remove_from_string('.', str(honorary.amount))
-                gross_amount = round(int(gross_amount) / float(settings["setting_data"]["percentage_honorary_bill"]))
-                tax = int(gross_amount) - int(honorary.amount)
-                net_amount = round(gross_amount - tax)
-                
-                data = {
-                    "fecha": american_date,
-                    "glosa": gloss,
-                    "detalle": {
-                        "debe": {
-                            111000102: gross_amount
-                        },
-                        "haber": {
-                            expense_type: net_amount,
-                            "221000223": tax,
-                        }
-                    },
-                    "operacion": "I",
-                    "documentos": {
-                        "emitidos": [
-                            {
-                                "dte": '',
-                                "folio": '',
-                            }
-                        ]
-                    },
-                }
-                
-                result = AccountingEntryClass(self.db).create(data, token=TOKEN)
-                
-                # Verificar si la respuesta fue exitosa
-                if result.get("status") not in ("success", "partial"):
-                    errors.append({
-                        "honorary_id": honorary.id,
-                        "error": f"Error al crear asiento contable: {result.get('status')} - {result.get('errors') or result}"
-                    })
-                    continue
-                
-                # Actualizar el honorario: status_id = 15 y periodo del mes de creación
-                honorary.status_id = 15
-                honorary.period = period
-                honorary.updated_date = datetime.now()
-                
-                self.db.add(honorary)
-                processed += 1
-                
-            except Exception as e:
-                errors.append({
-                    "honorary_id": honorary.id,
-                    "error": f"Error al procesar honorario: {str(e)}"
-                })
-                continue
-        
-        # Hacer commit de todos los cambios
-        try:
-            self.db.commit()
-        except Exception as e:
-            self.db.rollback()
-            errors.append({
-                "honorary_id": None,
-                "error": f"Error al guardar cambios en la base de datos: {str(e)}",
-            })
-            try:
-                from app.backend.classes.log_class import LogClass
-
-                LogClass(self.db).log_massive_errors(
-                    "honorary_massive_accountability",
-                    errors,
-                    process_name="Honorarios - Imputación masiva",
-                    reference_type="honorary",
-                )
-            except Exception:
-                pass
-            return {
-                "status": "error",
-                "message": f"Error al guardar cambios en la base de datos: {str(e)}",
-                "processed": processed,
-                "errors": errors
-            }
-
-        if errors:
-            try:
-                from app.backend.classes.log_class import LogClass
-
-                LogClass(self.db).log_massive_errors(
-                    "honorary_massive_accountability",
-                    errors,
-                    process_name="Honorarios - Imputación masiva",
-                    reference_type="honorary",
-                )
-            except Exception as log_exc:
-                print(f"massive_accountability log failed: {log_exc}")
-
         return {
             "status": "success",
-            "message": f"Procesamiento masivo completado. {processed} honorarios procesados exitosamente.",
-            "processed": processed,
-            "total_found": len(honoraries),
-            "errors": errors
+            "message": "La imputación masiva de honorarios está desactivada",
+            "processed": 0,
+            "errors": [],
         }
         
     @staticmethod
@@ -927,6 +774,17 @@ class HonoraryClass:
         domicilio = (getattr(data, "address", None) or "Sin dirección").strip()
         servicio = f"Boleta de Honorarios para {beneficiary_name}"
 
+        used_folios = {
+            int(folio)
+            for (folio,) in self.db.query(HonoraryModel.bte_folio)
+            .filter(
+                HonoraryModel.bte_folio.isnot(None),
+                HonoraryModel.id != honorary_id,
+            )
+            .all()
+            if folio
+        }
+
         try:
             result = emit_bte(
                 login_rut=login_rut,
@@ -939,6 +797,7 @@ class HonoraryClass:
                 servicio=servicio,
                 monto=int(amount),
                 issue_date=date.today(),
+                exclude_folios=used_folios,
             )
             print(
                 f"BTE emitida SII folio={result.folio} bruto={result.monto_bruto} "

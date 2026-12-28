@@ -110,9 +110,8 @@ def get_data_by_rut(rut: str, db: Session = Depends(get_db)):
 @honoraries.get("/massive_accountability")
 def massive_accountability(db: Session = Depends(get_db)):
     """
-    Endpoint GET para crear asientos contables masivos para todos los honorarios con status_id = 2.
-    Recorre toda la tabla honoraries y genera un asiento contable para cada uno,
-    similar al proceso de imputación individual pero procesando todos los registros de una vez.
+    Endpoint GET del cron de honorarios. La imputación masiva está desactivada:
+    no crea asientos ni cambia honorarios aceptados.
     """
     try:
         result = HonoraryClass(db).massive_accountability()
